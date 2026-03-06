@@ -34,62 +34,89 @@ def send_telegram(message: str):
     except Exception as e:
         print(f"[TELEGRAM EXCEPTION] {e}")
 
-# ── BINANCE API ───────────────────────────────────────────────────────────────
-BASE = "https://fapi.binance.com"
+# ── BYBIT API ─────────────────────────────────────────────────────────────────
+BASE = "https://api.bybit.com"
 
 def get_candidates():
+    """Fetch top gainers and losers from Bybit linear perpetuals."""
     try:
-        r = requests.get(f"{BASE}/fapi/v1/ticker/24hr", timeout=10)
+        r = requests.get(
+            f"{BASE}/v5/market/tickers",
+            params={"category": "linear"},
+            timeout=10
+        )
         r.raise_for_status()
-        tickers = r.json()
+        data = r.json()
+        if data.get("retCode") != 0:
+            print(f"[BYBIT ERROR] {data.get('retMsg')}")
+            return [], []
+
+        tickers = data["result"]["list"]
         usdt = [
             t for t in tickers
             if t["symbol"].endswith("USDT")
-            and float(t["quoteVolume"]) >= MIN_VOLUME_USDT
+            and float(t.get("turnover24h", 0)) >= MIN_VOLUME_USDT
+            and t.get("price24hPcnt") not in (None, "", "0")
         ]
+
         gainers = sorted(
-            [t for t in usdt if float(t["priceChangePercent"]) >= MIN_GAIN_24H],
-            key=lambda x: float(x["priceChangePercent"]), reverse=True
+            [t for t in usdt if float(t["price24hPcnt"]) * 100 >= MIN_GAIN_24H],
+            key=lambda x: float(x["price24hPcnt"]), reverse=True
         )[:TOP_GAINERS_COUNT]
+
         losers = sorted(
-            [t for t in usdt if float(t["priceChangePercent"]) <= -MIN_GAIN_24H],
-            key=lambda x: float(x["priceChangePercent"])
+            [t for t in usdt if float(t["price24hPcnt"]) * 100 <= -MIN_GAIN_24H],
+            key=lambda x: float(x["price24hPcnt"])
         )[:TOP_GAINERS_COUNT]
+
         return gainers, losers
     except Exception as e:
-        print(f"[BINANCE ERROR] get_candidates: {e}")
+        print(f"[BYBIT ERROR] get_candidates: {e}")
         return [], []
 
 def get_order_book(symbol: str):
+    """Get order book bid/ask imbalance from Bybit."""
     try:
         r = requests.get(
-            f"{BASE}/fapi/v1/depth",
-            params={"symbol": symbol, "limit": 50}, timeout=10
+            f"{BASE}/v5/market/orderbook",
+            params={"category": "linear", "symbol": symbol, "limit": 50},
+            timeout=10
         )
         r.raise_for_status()
-        d = r.json()
-        bid_vol = sum(float(b[1]) for b in d["bids"])
-        ask_vol = sum(float(a[1]) for a in d["asks"])
+        data = r.json()
+        if data.get("retCode") != 0:
+            return None
+        ob = data["result"]
+        bid_vol = sum(float(b[1]) for b in ob["b"])
+        ask_vol = sum(float(a[1]) for a in ob["a"])
         total = bid_vol + ask_vol
         if total == 0:
             return None
         return {"bid_pct": bid_vol / total * 100, "ask_pct": ask_vol / total * 100}
     except Exception as e:
-        print(f"[BINANCE ERROR] get_order_book {symbol}: {e}")
+        print(f"[BYBIT ERROR] get_order_book {symbol}: {e}")
         return None
 
-def get_klines(symbol: str, interval="15m", limit=50):
+def get_klines(symbol: str, interval="15", limit=50):
+    """Fetch klines for RSI and volume from Bybit."""
     try:
         r = requests.get(
-            f"{BASE}/fapi/v1/klines",
-            params={"symbol": symbol, "interval": interval, "limit": limit},
+            f"{BASE}/v5/market/kline",
+            params={"category": "linear", "symbol": symbol,
+                    "interval": interval, "limit": limit},
             timeout=10
         )
         r.raise_for_status()
         data = r.json()
-        return [float(k[4]) for k in data], [float(k[5]) for k in data]
+        if data.get("retCode") != 0:
+            return None, None
+        # Bybit returns [startTime, open, high, low, close, volume, turnover]
+        klines = data["result"]["list"]
+        closes  = [float(k[4]) for k in klines]
+        volumes = [float(k[5]) for k in klines]
+        return closes, volumes
     except Exception as e:
-        print(f"[BINANCE ERROR] get_klines {symbol}: {e}")
+        print(f"[BYBIT ERROR] get_klines {symbol}: {e}")
         return None, None
 
 def calc_rsi(closes: list, period=6):
@@ -163,9 +190,9 @@ def build_alert(asset: dict, direction: str, now: str) -> str:
 # ── CORE CHECKER ──────────────────────────────────────────────────────────────
 def check_asset(ticker: dict, direction: str):
     symbol   = ticker["symbol"]
-    gain     = float(ticker["priceChangePercent"])
+    gain     = float(ticker["price24hPcnt"]) * 100
     price    = float(ticker["lastPrice"])
-    vol_usdt = float(ticker["quoteVolume"])
+    vol_usdt = float(ticker.get("turnover24h", 0))
 
     ob = get_order_book(symbol)
     if not ob:
@@ -253,6 +280,7 @@ def scan():
 if __name__ == "__main__":
     print("=" * 50)
     print("  CRYPTO SETUP SCANNER — $50K → $100K")
+    print("  Powered by Bybit API")
     print("=" * 50)
     print(f"  LONG  — Ask ≥ {MIN_IMBALANCE}% | RSI {RSI_LONG_MIN}–{RSI_LONG_MAX}")
     print(f"  SHORT — Bid ≥ {MIN_IMBALANCE}% | RSI {RSI_SHORT_MIN}–{RSI_SHORT_MAX}")
